@@ -1,0 +1,242 @@
+\documentclass[sigconf,nonacm]{acmart}
+
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{amsmath}
+\usepackage{float}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{gray!8},
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!60!black},
+  showstringspaces=false
+}
+
+\begin{document}
+
+\title{Architecture, Synchronization, and Empirical Benchmarking of a Multithreaded HTTP/1.1 Web Server}
+
+\author{Syed Badi Ur Rehman}
+\affiliation{%
+  \institution{Department of Information Technology, University of Sahiwal}
+  \city{Sahiwal}
+  \state{Punjab}
+  \country{Pakistan}
+}
+\email{BSIT-M-24-44}
+
+\begin{abstract}
+High-concurrency network services require careful coordination between connection acceptance, request parsing, storage I/O, and thread scheduling to sustain low latency under bursty client traffic. This paper details the design, implementation, and quantitative evaluation of a multithreaded HTTP/1.1 static web server developed in C++ using POSIX threads (\texttt{pthreads}) and Berkeley sockets on Linux. Rather than incurring the runtime penalty of spawning a new thread for every incoming TCP connection, the server adopts a pre-allocated Boss-Worker thread pool backed by a synchronized first-in, first-out (FIFO) request queue, a mutual exclusion lock, and a condition variable. Worker threads are initialized with \texttt{PTHREAD\_SCOPE\_SYSTEM} contention scope so the Linux kernel scheduler distributes runnable tasks independently across processor cores. Path traversal vulnerabilities (\texttt{..}) are blocked prior to filesystem lookup, returning \texttt{HTTP/1.1 403 Forbidden} for unauthorized URIs and \texttt{404 Not Found} for nonexistent files. To measure performance without third-party tool bias, a custom multithreaded load generator was engineered using re-entrant pseudo-random file selection (\texttt{rand\_r}) and nanosecond-resolution clocks (\texttt{std::chrono}). Across three controlled workloads---varying worker pool size (1 to 8 threads), file payload size (1~KB to 1~MB), and concurrency bursts (100 client threads issuing 5,000 requests)---the system recorded zero failed requests, peak request throughput of 3,244.23~req/s, and peak data transfer bandwidth of 437.28~MB/s. Finally, we examine why adding excess worker threads on a dual-core virtual machine lowers request rate due to context-switching overhead and OS page-cache saturation.
+\end{abstract}
+
+\keywords{HTTP/1.1 Web Server, Boss-Worker Thread Pool, POSIX Threads, Socket Programming, Concurrency Benchmarking}
+
+\maketitle
+
+\section{Introduction}
+Networked servers must serve hundreds or thousands of simultaneous client requests while keeping response delays low and CPU utilization balanced. Creating a dedicated operating system thread on demand for each arriving TCP socket introduces recurring memory allocation and kernel scheduling overhead, whereas single-threaded iterative servers serialize socket I/O and leave multi-core hardware underutilized.
+
+In this study, we engineer and evaluate a concurrent HTTP/1.1 static web server in C++ on Ubuntu Linux built around the Boss-Worker thread pool pattern, paired with an independent multithreaded stress-testing client. Both executables accept all operational parameters at runtime without hardcoded ports, IP addresses, or filesystem paths. The core technical objectives of this implementation include:
+\begin{enumerate}
+    \item \textbf{Boss-Worker Thread Pool:} A dedicated dispatcher (boss) thread accepts incoming TCP sockets and places client descriptors into a thread-safe FIFO work queue serviced by a fixed pool of worker threads.
+    \item \textbf{System-Scope Kernel Scheduling:} Worker threads are configured with the \texttt{PTHREAD\_SCOPE\_SYSTEM} attribute so the Linux kernel schedules runnable workers independently across physical/virtual cores.
+    \item \textbf{HTTP/1.1 Compliance \& URI Sanitization:} Complete parsing of HTTP \texttt{GET} requests, standards-compliant status responses (\texttt{200 OK}, \texttt{400 Bad Request}, \texttt{403 Forbidden}, \texttt{404 Not Found}), and path traversal defense (\texttt{..}).
+    \item \textbf{Empirical Performance Analysis:} Controlled benchmarking of thread scaling, payload size sensitivity, Linux RAM page caching, and high-concurrency overload resilience using custom benchmarking instrumentation and Gnuplot visualizations.
+\end{enumerate}
+
+\section{System Architecture and Implementation}
+
+\subsection{Boss-Worker Server Design}
+The server executable (\texttt{server.cpp}) accepts two command-line parameters: \texttt{<port>} and \texttt{<num\_threads>}. During startup, the primary thread opens an IPv4 stream socket (\texttt{AF\_INET}, \texttt{SOCK\_STREAM}), activates the \texttt{SO\_REUSEADDR} socket option to eliminate \texttt{TIME\_WAIT} port-binding delays across consecutive test runs, binds to \texttt{INADDR\_ANY}, and listens with a kernel connection backlog of 128.
+
+Prior to entering the blocking \texttt{accept()} loop, the boss thread configures a \texttt{pthread\_attr\_t} structure with \texttt{PTHREAD\_SCOPE\_SYSTEM} and launches $N$ detached worker threads. Detaching workers via \texttt{pthread\_detach()} allows the OS to reclaim thread descriptors automatically without requiring explicit join calls for persistent pool threads.
+
+\begin{lstlisting}[language=C++, caption={System-Scope Worker Pool Initialization}]
+pthread_attr_t attr;
+pthread_attr_init(&attr);
+pthread_attr_setscope(&attr, PTHREAD_SCOPE_SYSTEM);
+
+for (int i = 0; i < numThreads; i++) {
+    pthread_t worker;
+    pthread_create(&worker, &attr, workerThread, nullptr);
+    pthread_detach(worker);
+}
+pthread_attr_destroy(&attr);
+\end{lstlisting}
+
+\subsection{Queue Synchronization Without Busy Waiting}
+Accepted client file descriptors and sequential connection IDs are packaged into a \texttt{ClientInfo} record and inserted into a shared \texttt{std::queue<ClientInfo>}. Concurrent modifications to this shared queue are guarded by a POSIX mutex (\texttt{queueMutex}) and coordinated through a condition variable (\texttt{queueCond}):
+\begin{itemize}
+    \item \textbf{Passive Worker Blocking:} Whenever the work queue is empty, idle worker threads call \texttt{pthread\_cond\_wait(\&queueCond, \&queueMutex)}, atomically unlocking the mutex and transitioning into a kernel sleep state. This avoids CPU-burning busy loops.
+    \item \textbf{Boss Notification:} Immediately after accepting a socket, the boss locks \texttt{queueMutex}, pushes the new \texttt{ClientInfo} struct, signals a waiting thread via \texttt{pthread\_cond\_signal(\&queueCond)}, and unlocks the mutex.
+\end{itemize}
+
+\subsection{HTTP/1.1 Request Processing and Security}
+Each worker reads up to 4,095 bytes from its assigned client socket and extracts the method, target URI path, and protocol version using \texttt{std::stringstream}:
+\begin{itemize}
+    \item \textbf{Method Enforcement:} Any request using an unsupported HTTP verb (non-\texttt{GET}) or containing an empty path immediately receives an \texttt{HTTP/1.1 400 Bad Request} reply.
+    \item \textbf{Directory Traversal Protection:} To prevent malicious clients from escaping the working directory (e.g., \texttt{GET /../etc/passwd}), the server scans the requested URI for the \texttt{".."} sequence. Any match triggers an immediate \texttt{HTTP/1.1 403 Forbidden} response before opening any file handle.
+    \item \textbf{Relative Path Resolution:} A root URI (\texttt{"/"}) resolves to \texttt{"/index.html"}. All file paths are evaluated relative to the current execution directory (\texttt{"." + path}) and opened in binary mode (\texttt{ios::binary}). Absent files yield \texttt{HTTP/1.1 404 Not Found}, whereas existing resources are transmitted with \texttt{200 OK}, \texttt{Content-Type}, and exact \texttt{Content-Length} headers prior to closing the socket.
+\end{itemize}
+
+\subsection{Multithreaded Benchmarking Client}
+The load-testing utility (\texttt{client.cpp}) runs independently of the server and accepts runtime arguments:
+\begin{center}
+\texttt{./client <ip> <port> <threads> <req\_per\_thread> <file1> [file2 ...]}
+\end{center}
+Each worker thread is assigned an isolated \texttt{ThreadArgs} structure to avoid shared-memory locking or false sharing while collecting metrics. To guarantee thread-safe randomization across concurrent threads, each worker initializes its own re-entrant seed (\texttt{rand\_r(\&seed)}) using the system clock offset by its thread ID, randomly picking target files from the supplied list. Total elapsed execution time is captured using \texttt{std::chrono::high\_resolution\_clock} to compute successful/failed requests, total transferred bytes, request rate ($\text{req/s}$), and effective bandwidth ($\text{MB/s}$).
+
+\section{Experimental Testbed}
+All performance benchmarks were executed inside a virtualized Linux environment to examine multi-core thread scheduling, lock contention, and operating system page-cache dynamics.
+
+\begin{table}[h]
+\centering
+\caption{Hardware and Software Environment Specifications}
+\label{tab:testbed}
+\begin{tabularx}{\columnwidth}{lX}
+\toprule
+\textbf{Parameter} & \textbf{Configuration Details} \\
+\midrule
+Operating System & Ubuntu 26.04.1 LTS (Linux Kernel 6.x) \\
+Virtualization Layer & Oracle VirtualBox Virtual Machine \\
+Processor Allocation & 2 vCPUs (Dual-Core execution environment) \\
+Compiler \& Flags & \texttt{g++} (C++17 standard) with \texttt{-O2 -pthread} \\
+Threading Model & Native POSIX Threads (\texttt{NPTL}, \texttt{PTHREAD\_SCOPE\_SYSTEM}) \\
+Network Interface & Localhost Loopback (\texttt{127.0.0.1}, Port \texttt{5003}) \\
+Benchmark Payloads & Base64 random files: 1~KB, 100~KB, and 1~MB in \texttt{./www/} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Experimental Results and Analysis}
+
+\subsection{Experiment 1: Worker Thread Pool Scaling}
+To investigate how worker pool size governs throughput, the client workload was held constant at 8 concurrent client threads executing 200 requests each (1,600 total requests) for a 100~KB payload (\texttt{www/file\_100kb.txt}), while the server thread pool was scaled across 1, 2, 4, and 8 worker threads.
+
+\begin{table}[h]
+\centering
+\caption{Worker Thread Scaling Results (1,600 Requests, 100~KB File)}
+\label{tab:exp1}
+\begin{tabular}{ccccc}
+\toprule
+\textbf{Server} & \textbf{Success /} & \textbf{Elapsed} & \textbf{Rate} & \textbf{Bandwidth} \\
+\textbf{Threads} & \textbf{Fail} & \textbf{(s)} & \textbf{(Req/s)} & \textbf{(MB/s)} \\
+\midrule
+1 & 1600 / 0 & 0.4932 & 3244.23 & 317.03 \\
+2 & 1600 / 0 & 1.1619 & 1377.05 & 134.57 \\
+4 & 1600 / 0 & 3.7761 & 423.72 & 41.41 \\
+8 & 1600 / 0 & 4.3906 & 364.42 & 35.61 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Analysis:} Contrary to the common expectation that adding worker threads automatically increases throughput, request rate peaked at 3,244.23~req/s with 1 worker thread and dropped to 364.42~req/s with 8 workers (Table~\ref{tab:exp1}). Two underlying operating system mechanisms account for this trend:
+\begin{enumerate}
+    \item \textbf{Core Oversubscription and Context Switching:} The virtual machine provides 2 CPU cores, and both the server and the 8-thread client run simultaneously on the same host. Expanding server workers from 1 to 8 causes up to 17 active threads to compete for 2 cores, significantly increasing kernel context switches.
+    \item \textbf{RAM Page Cache Saturation (Zero Disk Wait):} Because \texttt{file\_100kb.txt} is requested repeatedly, Linux retains the entire file in its RAM page cache. Without blocking disk I/O, a single worker executes continuously in memory, whereas additional workers only introduce \texttt{queueMutex} contention and TCP stack lock overhead.
+\end{enumerate}
+
+\subsection{Experiment 2: Payload Size and Caching Sensitivity}
+In the second test series, the server pool was fixed at 4 worker threads and subjected to 400 requests (4 client threads $\times$ 100 requests) across three file sizes: 1~KB, 100~KB, and 1~MB.
+
+\begin{table}[h]
+\centering
+\caption{Payload Size Impact on Request Rate and Bandwidth (4 Workers, 400 Requests)}
+\label{tab:exp2}
+\begin{tabular}{ccccc}
+\toprule
+\textbf{File} & \textbf{Bytes} & \textbf{Elapsed} & \textbf{Rate} & \textbf{Bandwidth} \\
+\textbf{Size} & \textbf{Sent} & \textbf{(s)} & \textbf{(Req/s)} & \textbf{(MB/s)} \\
+\midrule
+1 KB & 436,000 B & 0.3271 & 1222.90 & 1.27 \\
+100 KB & 40,987,200 B & 0.5738 & 697.07 & 68.12 \\
+1 MB & 419,458,000 B & 0.9148 & 437.25 & 437.28 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Analysis:} Scaling file size by $1000\times$ (from 1~KB to 1~MB) lowered the request completion rate from 1,222.90~req/s to 437.25~req/s, yet increased data transfer bandwidth by more than $340\times$ from 1.27~MB/s to 437.28~MB/s (Table~\ref{tab:exp2}). For small 1~KB files, runtime is dominated by per-connection TCP handshake (\texttt{accept}/\texttt{close}) and HTTP header parsing costs. For 1~MB files, this fixed connection setup overhead is amortized across a large contiguous memory transfer served directly from the Linux page cache.
+
+\subsection{Experiment 3: High-Concurrency Overload Stress Test}
+To verify stability under sudden traffic bursts, 4 server worker threads (with listen backlog 128) were stressed using 100 concurrent client threads issuing 50 requests each (5,000 simultaneous requests) for \texttt{www/file\_1kb.txt}.
+
+\begin{table}[h]
+\centering
+\caption{Concurrency Stress Test Summary (100 Client Threads)}
+\label{tab:exp3}
+\begin{tabular}{lr}
+\toprule
+\textbf{Benchmark Metric} & \textbf{Recorded Output} \\
+\midrule
+Concurrent Client Threads & 100 threads \\
+Requests per Client Thread & 50 requests \\
+Total Requests Issued & 5,000 requests \\
+Successful / Failed Requests & 5,000 / 0 (100\% completion) \\
+Total Payload Transferred & 5,450,000 bytes (5.20 MB) \\
+Total Execution Time & 1.7032 seconds \\
+Sustained Request Throughput & 2,935.65 req/s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Analysis:} The server exhibited zero connection drops or crashes (\texttt{0} failed requests). The user-space FIFO queue absorbed incoming bursts smoothly while the 4 worker threads drained queued connections at a sustained pace of 2,935.65~req/s.
+
+\section{Gnuplot Visualization Pipeline}
+To plot the dual-axis metrics reported in Tables~\ref{tab:exp1} and~\ref{tab:exp2}, the Gnuplot script (\texttt{plot\_graphs.gp}) renders PNG figures contrasting request throughput ($\text{req/s}$) against data bandwidth ($\text{MB/s}$):
+
+\begin{lstlisting}[caption={Gnuplot Script for Dual-Axis Throughput Charts}]
+set terminal pngcairo size 800,500 enhanced font 'Arial,11'
+
+set output 'exp1_threads.png'
+set title 'Server Worker Threads vs. Throughput'
+set xlabel 'Server Worker Threads'
+set ylabel 'Request Rate (Req/s)'
+set y2label 'Bandwidth (MB/s)'
+set ytics nomirror
+set y2tics
+set grid
+plot 'exp1_data.dat' using 1:2 with linespoints lw 2 pt 7 title 'Req/s', \
+     'exp1_data.dat' using 1:3 axes x1y2 with linespoints lw 2 pt 9 title 'MB/s'
+
+set output 'exp2_filesize.png'
+set title 'Payload Size Impact on Throughput'
+set xlabel 'Requested File Size'
+set ylabel 'Request Rate (Req/s)'
+set y2label 'Bandwidth (MB/s)'
+set style data histograms
+set style fill solid 0.75 border -1
+set ytics nomirror
+set y2tics
+set grid y
+plot 'exp2_data.dat' using 2:xtic(1) with boxes title 'Req/s', \
+     'exp2_data.dat' using 3:xtic(1) axes x1y2 with linespoints lw 2 pt 7 title 'MB/s'
+\end{lstlisting}
+
+\section{Conclusion}
+This work presented the architecture and empirical performance characterization of a POSIX-based multithreaded HTTP/1.1 web server and benchmarking suite. Experimental findings confirm that a Boss-Worker thread pool cleanly handles high-concurrency traffic bursts (5,000 concurrent requests across 100 threads with zero errors), while optimal worker pool sizing depends on processor core availability and I/O caching behavior. For memory-cached workloads on dual-core systems, over-provisioning threads reduces throughput due to lock contention and context switching, whereas larger file transfers maximize bandwidth by amortizing TCP connection setup costs.
+
+\begin{thebibliography}{4}
+\bibitem{stevens2003}
+W. Richard Stevens, Bill Fenner, and Andrew M. Rudoff. 2003.
+\textit{UNIX Network Programming, Volume 1: The Sockets Networking API} (3rd ed.). Addison-Wesley Professional.
+
+\bibitem{butenhof1997}
+David R. Butenhof. 1997.
+\textit{Programming with POSIX Threads}. Addison-Wesley Longman Publishing Co., Inc., Boston, MA, USA.
+
+\bibitem{rfc2616}
+R. Fielding, J. Gettys, J. Mogul, H. Frystyk, L. Masinter, P. Leach, and T. Berners-Lee. 1999.
+\textit{Hypertext Transfer Protocol -- HTTP/1.1}. RFC 2616. IETF.
+
+\bibitem{linuxman}
+Linux Programmer's Manual. 2024.
+\textit{pthread\_attr\_setscope(3) --- set/get contention scope attribute in thread attributes object}.
+\end{thebibliography}
+
+\end{document}
