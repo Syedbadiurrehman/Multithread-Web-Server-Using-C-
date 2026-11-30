@@ -22,14 +22,14 @@
 
 \title{Architecture, Synchronization, and Empirical Benchmarking of a Multithreaded HTTP/1.1 Web Server}
 
-\author{Syed Badi Ur Rehman}
+\author{Syed Rashid , Haris}
 \affiliation{%
-  \institution{Department of Information Technology, University of Sahiwal}
+  \institution{Department of Software Engineering, University of Sahiwal}
   \city{Sahiwal}
   \state{Punjab}
   \country{Pakistan}
 }
-\email{BSIT-M-24-44}
+\email{BSSE-M-25-48, BSSE-M-25-50}
 
 \begin{abstract}
 High-concurrency network services require careful coordination between connection acceptance, request parsing, storage I/O, and thread scheduling to sustain low latency under bursty client traffic. This paper details the design, implementation, and quantitative evaluation of a multithreaded HTTP/1.1 static web server developed in C++ using POSIX threads (\texttt{pthreads}) and Berkeley sockets on Linux. Rather than incurring the runtime penalty of spawning a new thread for every incoming TCP connection, the server adopts a pre-allocated Boss-Worker thread pool backed by a synchronized first-in, first-out (FIFO) request queue, a mutual exclusion lock, and a condition variable. Worker threads are initialized with \texttt{PTHREAD\_SCOPE\_SYSTEM} contention scope so the Linux kernel scheduler distributes runnable tasks independently across processor cores. Path traversal vulnerabilities (\texttt{..}) are blocked prior to filesystem lookup, returning \texttt{HTTP/1.1 403 Forbidden} for unauthorized URIs and \texttt{404 Not Found} for nonexistent files. To measure performance without third-party tool bias, a custom multithreaded load generator was engineered using re-entrant pseudo-random file selection (\texttt{rand\_r}) and nanosecond-resolution clocks (\texttt{std::chrono}). Across three controlled workloads---varying worker pool size (1 to 8 threads), file payload size (1~KB to 1~MB), and concurrency bursts (100 client threads issuing 5,000 requests)---the system recorded zero failed requests, peak request throughput of 3,244.23~req/s, and peak data transfer bandwidth of 437.28~MB/s. Finally, we examine why adding excess worker threads on a dual-core virtual machine lowers request rate due to context-switching overhead and OS page-cache saturation.
